@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "krittika-gate"
+version = "0.1.0"
+description = "Deterministic + TypeSafe Jev (/v1/systemone) repo triage, AST anti-slop, and fail-closed PR readiness gate."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Soumyajit Ghosh", email = "somu@users.noreply.github.com" }]
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6", "mypy>=1.10"]
+
+[project.scripts]
+krittika-gate = "krittika_gate.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.mypy]
+python_version = "3.9"
+strict = false
+warn_return_any = true
+warn_unused_configs = true
+mypy_path = "src"
