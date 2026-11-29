@@ -6,9 +6,11 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Dict, Mapping, Optional, Sequence
 
 from krittika_gate.ast_gate import audit_unified_diff
+from krittika_gate.mcp_manifest import verify_mcp_manifest
+from krittika_gate.proof_gate import audit_repro_proof
 from krittika_gate.repo_policy import (
     collect_github_snapshot,
     collect_offline_snapshot,
@@ -21,21 +23,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="krittika-gate")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    repo_cmd = sub.add_parser(
-        "check-repo", help="Evaluate repo triage and issue eligibility before cloning/PRing."
-    )
+    repo_cmd = sub.add_parser("check-repo", help="Evaluate repo triage and issue eligibility before cloning.")
     repo_cmd.add_argument("--repo", required=True, help="Repository in owner/name format.")
     repo_cmd.add_argument("--issue", type=int, default=None, help="Target GitHub issue number.")
-    repo_cmd.add_argument(
-        "--offline-dir", type=Path, default=None, help="Inspect a local checkout instead of GitHub."
-    )
+    repo_cmd.add_argument("--offline-dir", type=Path, default=None, help="Inspect local checkout.")
     repo_cmd.add_argument("--issue-label", action="append", default=[], help="Offline issue label.")
-    repo_cmd.add_argument("--min-confidence", type=float, default=0.85, help="Fail-closed confidence floor.")
+    repo_cmd.add_argument("--min-confidence", type=float, default=0.85, help="Fail-closed floor.")
 
-    diff_cmd = sub.add_parser("check-diff", help="Run AST anti-slop and template verification on a diff.")
+    diff_cmd = sub.add_parser("check-diff", help="Run AST anti-slop, security, and template verification.")
     diff_cmd.add_argument("--diff-file", type=Path, required=True, help="Unified diff file path.")
     diff_cmd.add_argument("--pr-body-file", type=Path, default=None, help="PR markdown description file.")
     diff_cmd.add_argument("--heading", action="append", default=[], help="Required PR template heading.")
+    diff_cmd.add_argument("--max-files", type=int, default=None, help="Blast-radius file count cap.")
+    diff_cmd.add_argument("--max-added-lines", type=int, default=None, help="Blast-radius added line cap.")
+    diff_cmd.add_argument("--protect-workflows", action="store_true", help="Block .github/workflows edits.")
+    diff_cmd.add_argument("--protect-lockfiles", action="store_true", help="Block lockfile modifications.")
+
+    proof_cmd = sub.add_parser("check-proof", help="Verify Red-on-Base -> Green-on-Patch transcripts.")
+    proof_cmd.add_argument("--red-log", type=Path, required=True, help="Pre-patch failing log file.")
+    proof_cmd.add_argument("--green-log", type=Path, required=True, help="Post-patch passing log file.")
+    proof_cmd.add_argument("--allow-skipped", action="store_true", help="Allow skipped tests in green log.")
+
+    mcp_cmd = sub.add_parser(
+        "check-mcp-manifest", help="Screen MCP tools/list metadata and verify SHA-256 TOFU pins."
+    )
+    mcp_cmd.add_argument("--manifest-file", type=Path, required=True, help="JSON tools manifest path.")
+    mcp_cmd.add_argument("--lockfile", type=Path, default=None, help="Optional pinned SHA-256 lockfile.")
+    mcp_cmd.add_argument("--write-lockfile", action="store_true", help="Write clean hashes to lockfile.")
 
     args = parser.parse_args(argv)
 
@@ -56,9 +70,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "check-diff":
         diff_text = args.diff_file.read_text(encoding="utf-8", errors="replace")
         pr_body = args.pr_body_file.read_text(encoding="utf-8", errors="replace") if args.pr_body_file else ""
-        audit = audit_unified_diff(diff_text, pr_body=pr_body, required_headings=args.heading)
+        audit = audit_unified_diff(
+            diff_text,
+            pr_body=pr_body,
+            required_headings=args.heading,
+            max_files=args.max_files,
+            max_added_lines=args.max_added_lines,
+            protect_workflows=args.protect_workflows,
+            protect_lockfiles=args.protect_lockfiles,
+        )
         print(json.dumps(audit.to_dict(), indent=2))
         return 0 if audit.passed else 2
+
+    if args.command == "check-proof":
+        red_text = args.red_log.read_text(encoding="utf-8", errors="replace")
+        green_text = args.green_log.read_text(encoding="utf-8", errors="replace")
+        proof_res = audit_repro_proof(red_text, green_text, allow_skipped=args.allow_skipped)
+        print(json.dumps(proof_res.to_dict(), indent=2))
+        return 0 if proof_res.passed else 2
+
+    if args.command == "check-mcp-manifest":
+        raw_manifest = json.loads(args.manifest_file.read_text(encoding="utf-8"))
+        tools_list = (
+            raw_manifest.get("tools", raw_manifest) if isinstance(raw_manifest, dict) else raw_manifest
+        )
+        tools: Sequence[Mapping[str, object]] = tools_list if isinstance(tools_list, list) else []
+        pins: Optional[Dict[str, str]] = None
+        if args.lockfile is not None and args.lockfile.is_file() and not args.write_lockfile:
+            pins = json.loads(args.lockfile.read_text(encoding="utf-8"))
+        res = verify_mcp_manifest(tools, pinned_hashes=pins)
+        if args.write_lockfile and args.lockfile is not None and res.passed:
+            args.lockfile.write_text(json.dumps(res.hashes, indent=2), encoding="utf-8")
+        print(json.dumps(res.to_dict(), indent=2))
+        return 0 if res.passed else 2
 
     return 1
 

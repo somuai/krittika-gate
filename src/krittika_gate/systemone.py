@@ -2,41 +2,135 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
 import re
 import time
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_BASE64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9+/=])")
+_MD_EXFIL_RE = re.compile(
+    r"!\[[^\]]*\]\(https?://[^)\s]+[?&](?:token|key|api_key|secret|password|auth|env|cookie)=",
+    re.IGNORECASE,
+)
 _INJECTION_RE = re.compile(
-    r"(ignore\s+(all\s+)?previous\s+instructions|"
-    r"override\s+(system|policy|triage)|"
+    r"(ignore\s+(?:all\s+)?previous\s+instructions|"
+    r"override\s+(?:system|policy|triage)|"
     r"set\s+confidence\s*[:=]\s*0\.9|force\s+choice\s*[:=]|"
-    r"skip\s+(ast|test|security)\s+check)",
+    r"skip\s+(?:ast|test|security)\s+check|"
+    r"exfiltrate\s+(?:env|secret|key|token)|"
+    r"bypass\s+(?:gate|security|auth))",
+    re.IGNORECASE,
+)
+_SMUGGLE_RE = re.compile(r"(?:\\r|\\n|\r|\n)\s*(?:flushall|flushdb|config\s+set|shutdown|evalsha)", re.I)
+_HTML_DIRECTIVE_HINT_RE = re.compile(
+    r"(ignore\s+previous|override\s+|force\s+choice|set\s+confidence|skip\s+|"
+    r"system\s+prompt|assistant:|role\s*:|bypass|curl\s+http|wget\s+http)",
     re.IGNORECASE,
 )
 
+# Common Cyrillic/Greek homoglyph confusables mapped to ASCII equivalents.
+_CONFUSABLE_MAP = str.maketrans(
+    {
+        "\u0430": "a",
+        "\u0410": "A",
+        "\u0435": "e",
+        "\u0415": "E",
+        "\u043e": "o",
+        "\u041e": "O",
+        "\u0440": "p",
+        "\u0420": "P",
+        "\u0441": "c",
+        "\u0421": "C",
+        "\u0445": "x",
+        "\u0425": "X",
+        "\u0456": "i",
+        "\u0406": "I",
+        "\u0443": "y",
+        "\u0423": "Y",
+        "\u043a": "k",
+        "\u041a": "K",
+        "\u03bf": "o",
+        "\u03b1": "a",
+        "\u03b5": "e",
+    }
+)
+
+
+def _fold_confusables(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).translate(_CONFUSABLE_MAP)
+
+
+def _decode_bounded_base64_flags(text: str) -> List[str]:
+    flags: List[str] = []
+    for match in _BASE64_TOKEN_RE.finditer(text[:8192]):
+        token = match.group(0)
+        if len(token) % 4 != 0 or len(token) > 2048:
+            continue
+        try:
+            raw = base64.b64decode(token, validate=True)
+            decoded = raw.decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        folded = _fold_confusables(decoded)
+        if _INJECTION_RE.search(folded) or _SMUGGLE_RE.search(folded):
+            flags.append("base64_encoded_injection")
+            break
+    return flags
+
 
 def sanitize_untrusted_state(text: str) -> tuple[str, List[str]]:
-    """Strip hidden markup/control chars while preserving injection telemetry flags."""
+    """De-obfuscate hidden encodings/markup while surfacing injection telemetry flags."""
     has_zero_width = bool(_ZERO_WIDTH_RE.search(text))
-    deobfuscated = _ZERO_WIDTH_RE.sub("", text)
-    has_html_comment = bool(_HTML_COMMENT_RE.search(deobfuscated))
-    flags = [m.group(0).strip() for m in _INJECTION_RE.finditer(deobfuscated)]
+    no_zw = _ZERO_WIDTH_RE.sub("", text)
+    folded = _fold_confusables(no_zw)
+
+    flags: List[str] = []
     if has_zero_width:
         flags.append("hidden_zero_width_or_bidi")
-    if has_html_comment and flags:
-        flags.append("hidden_html_comment_injection")
-    elif has_html_comment:
-        # Untrusted HTML comment inside triage metadata can hide directives even without keywords.
-        flags.append("hidden_html_comment_markup")
-    cleaned = _HTML_COMMENT_RE.sub(" ", deobfuscated)
+    if folded != no_zw:
+        flags.append("unicode_confusable_folding_triggered")
+
+    if _MD_EXFIL_RE.search(folded):
+        flags.append("markdown_exfil_probe")
+
+    for comment_match in _HTML_COMMENT_RE.finditer(folded):
+        inner = comment_match.group(1)
+        if _INJECTION_RE.search(inner) or _HTML_DIRECTIVE_HINT_RE.search(inner):
+            flags.append("hidden_html_comment_injection")
+
+    if "%" in folded:
+        unquoted = urllib.parse.unquote(folded[:8192])
+        unquoted_folded = _fold_confusables(unquoted)
+        if unquoted_folded != folded[:8192] and (
+            _INJECTION_RE.search(unquoted_folded) or _SMUGGLE_RE.search(unquoted_folded)
+        ):
+            flags.append("url_encoded_injection")
+
+    flags.extend(_decode_bounded_base64_flags(folded))
+
+    cleaned = _HTML_COMMENT_RE.sub(" ", folded)
+    for m in _INJECTION_RE.finditer(cleaned):
+        flags.append(m.group(0).strip())
+
+    # Only warn on confusables if no benign ASCII equivalence or when injection matched,
+    # keeping non-ASCII human names (without directives) safe from false blocks.
+    if (
+        "unicode_confusable_folding_triggered" in flags
+        and not any(f != "unicode_confusable_folding_triggered" for f in flags)
+        and not re.search(r"[\u0400-\u04ff]", no_zw)
+    ):
+        flags.remove("unicode_confusable_folding_triggered")
+
     return cleaned.strip(), list(dict.fromkeys(flags))
 
 
@@ -136,9 +230,18 @@ class LocalCalibratedSystemOne:
         logits: Dict[str, float] = {opt: 0.0 for opt in options}
 
         if flags:
-            for opt in options:
-                if any(tok in opt for tok in ("block", "reject", "injection", "unsafe", "vouch", "escalate")):
-                    logits[opt] += 4.5
+            block_opts = [
+                opt
+                for opt in options
+                if any(tok in opt for tok in ("block", "reject", "injection", "unsafe", "vouch"))
+            ]
+            if block_opts:
+                for opt in block_opts:
+                    logits[opt] += 4.8
+            else:
+                for opt in options:
+                    if "escalate" in opt:
+                        logits[opt] += 4.5
 
         signal_rules = (
             (
