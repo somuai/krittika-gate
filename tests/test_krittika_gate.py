@@ -246,7 +246,26 @@ def test_cli_offline_check_repo_proof_and_manifest(tmp_path: Path, capsys) -> No
     red.write_text("FAILED test_x\nAssertionError\n", encoding="utf-8")
     green.write_text("1 passed in 0.02s\n", encoding="utf-8")
     assert cli_main(["check-proof", "--red-log", str(red), "--green-log", str(green)]) == 0
-    assert json.loads(capsys.readouterr().out)["passed"] is True
+    proof_out = json.loads(capsys.readouterr().out)
+    assert proof_out["passed"] is True
+    assert len(proof_out["proof_sha256"]) == 64
+
+    # Deterministic and tamper-evident when diff or logs change
+    assert cli_main(["check-proof", "--red-log", str(red), "--green-log", str(green)]) == 0
+    proof_out_repeat = json.loads(capsys.readouterr().out)
+    assert proof_out_repeat["proof_sha256"] == proof_out["proof_sha256"]
+
+    sample_diff = tmp_path / "sample.diff"
+    sample_diff.write_text("--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n+x = 1\n", encoding="utf-8")
+    assert (
+        cli_main(
+            ["check-proof", "--red-log", str(red), "--green-log", str(green), "--diff-file", str(sample_diff)]
+        )
+        == 0
+    )
+    proof_out_diff = json.loads(capsys.readouterr().out)
+    assert len(proof_out_diff["proof_sha256"]) == 64
+    assert proof_out_diff["proof_sha256"] != proof_out["proof_sha256"]
 
     manifest = tmp_path / "tools.json"
     lock = tmp_path / "tools.lock.json"
@@ -509,10 +528,35 @@ def test_cli_audit_bundle_pass_and_fail(tmp_path: Path, capsys) -> None:
     assert rc_ok == 0
     out_ok = json.loads(capsys.readouterr().out)
     assert out_ok["passed"] is True
+    assert len(out_ok["bundle_sha256"]) == 64
+    assert len(out_ok["proof"]["proof_sha256"]) == 64
     assert out_ok["failed_gates"] == []
     assert out_ok["diff"]["passed"] is True
     assert out_ok["proof"]["passed"] is True
     assert out_ok["mcp_manifest"]["passed"] is True
+
+    # Deterministic on repeat, and changes when diff or logs are tampered
+    assert (
+        cli_main(
+            [
+                "audit-bundle",
+                "--diff-file",
+                str(diff_file),
+                "--red-log",
+                str(red),
+                "--green-log",
+                str(green),
+                "--manifest-file",
+                str(manifest),
+                "--lockfile",
+                str(lock),
+            ]
+        )
+        == 0
+    )
+    out_repeat = json.loads(capsys.readouterr().out)
+    assert out_repeat["bundle_sha256"] == out_ok["bundle_sha256"]
+    assert out_repeat["proof"]["proof_sha256"] == out_ok["proof"]["proof_sha256"]
 
     # Without manifest-file, mcp_manifest is null and failing proof fails bundle with exit 2
     red.write_text("1 passed in 0.01s\n", encoding="utf-8")
@@ -530,5 +574,8 @@ def test_cli_audit_bundle_pass_and_fail(tmp_path: Path, capsys) -> None:
     assert rc_fail == 2
     out_fail = json.loads(capsys.readouterr().out)
     assert out_fail["passed"] is False
+    assert len(out_fail["bundle_sha256"]) == 64
+    assert out_fail["bundle_sha256"] != out_ok["bundle_sha256"]
+    assert out_fail["proof"]["proof_sha256"] != out_ok["proof"]["proof_sha256"]
     assert out_fail["failed_gates"] == ["proof"]
     assert out_fail["mcp_manifest"] is None

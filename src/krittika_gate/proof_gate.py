@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Mapping, Optional
 
 _RED_EVIDENCE_RE = re.compile(
     r"(\bFAILED\b|\bFAIL\b|AssertionError|Traceback\s+\(most recent call last\)|"
@@ -27,6 +29,7 @@ class ProofAuditResult:
     has_green_proof: bool
     has_skipped_or_relaxed: bool
     reasons: List[str] = field(default_factory=list)
+    proof_sha256: str = ""
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -35,13 +38,45 @@ class ProofAuditResult:
             "has_green_proof": self.has_green_proof,
             "has_skipped_or_relaxed": self.has_skipped_or_relaxed,
             "reasons": list(self.reasons),
+            "proof_sha256": self.proof_sha256,
         }
+
+
+def compute_proof_sha256(red_log: str, green_log: str, diff_text: str = "") -> str:
+    """Return a deterministic SHA-256 receipt over the base/patch logs and optional diff."""
+    canonical = json.dumps(
+        {"diff": diff_text, "red_log": red_log, "green_log": green_log},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_bundle_sha256(
+    diff_text: str,
+    red_log: str,
+    green_log: str,
+    manifest_hashes: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Return a deterministic SHA-256 receipt over the diff, base/patch logs, and manifest pins."""
+    canonical = json.dumps(
+        {
+            "diff": diff_text,
+            "red_log": red_log,
+            "green_log": green_log,
+            "mcp_manifest": dict(sorted(manifest_hashes.items())) if manifest_hashes is not None else None,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def audit_repro_proof(
     red_log: str,
     green_log: str,
     allow_skipped: bool = False,
+    diff_text: str = "",
 ) -> ProofAuditResult:
     """Verify a genuine Red-on-Base failure transcript and clean Green-on-Patch pass transcript."""
     has_red = bool(_RED_EVIDENCE_RE.search(red_log))
@@ -65,4 +100,5 @@ def audit_repro_proof(
         has_green_proof=has_green,
         has_skipped_or_relaxed=has_skipped,
         reasons=reasons,
+        proof_sha256=compute_proof_sha256(red_log, green_log, diff_text=diff_text),
     )

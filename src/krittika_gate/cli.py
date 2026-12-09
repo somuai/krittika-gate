@@ -10,7 +10,7 @@ from typing import Dict, Mapping, Optional, Sequence
 
 from krittika_gate.ast_gate import DiffAuditResult, audit_unified_diff
 from krittika_gate.mcp_manifest import ManifestAuditResult, verify_mcp_manifest
-from krittika_gate.proof_gate import ProofAuditResult, audit_repro_proof
+from krittika_gate.proof_gate import ProofAuditResult, audit_repro_proof, compute_bundle_sha256
 from krittika_gate.repo_policy import (
     collect_github_snapshot,
     collect_offline_snapshot,
@@ -53,7 +53,9 @@ def _run_diff_audit(args: argparse.Namespace) -> DiffAuditResult:
 def _run_proof_audit(args: argparse.Namespace) -> ProofAuditResult:
     red_text = args.red_log.read_text(encoding="utf-8", errors="replace")
     green_text = args.green_log.read_text(encoding="utf-8", errors="replace")
-    return audit_repro_proof(red_text, green_text, allow_skipped=args.allow_skipped)
+    diff_file = getattr(args, "diff_file", None)
+    diff_text = diff_file.read_text(encoding="utf-8", errors="replace") if diff_file is not None else ""
+    return audit_repro_proof(red_text, green_text, allow_skipped=args.allow_skipped, diff_text=diff_text)
 
 
 def _run_manifest_audit(
@@ -90,6 +92,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     proof_cmd = sub.add_parser("check-proof", help="Verify Red-on-Base -> Green-on-Patch transcripts.")
     proof_cmd.add_argument("--red-log", type=Path, required=True, help="Pre-patch failing log file.")
     proof_cmd.add_argument("--green-log", type=Path, required=True, help="Post-patch passing log file.")
+    proof_cmd.add_argument(
+        "--diff-file", type=Path, default=None, help="Optional unified diff to bind in receipt."
+    )
     proof_cmd.add_argument("--allow-skipped", action="store_true", help="Allow skipped tests in green log.")
 
     mcp_cmd = sub.add_parser(
@@ -146,8 +151,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if res.passed else 2
 
     if args.command == "audit-bundle":
+        diff_text = args.diff_file.read_text(encoding="utf-8", errors="replace")
+        red_text = args.red_log.read_text(encoding="utf-8", errors="replace")
+        green_text = args.green_log.read_text(encoding="utf-8", errors="replace")
         audit = _run_diff_audit(args)
-        proof_res = _run_proof_audit(args)
+        proof_res = audit_repro_proof(
+            red_text, green_text, allow_skipped=args.allow_skipped, diff_text=diff_text
+        )
         manifest_res = (
             _run_manifest_audit(args.manifest_file, lockfile=args.lockfile)
             if args.manifest_file is not None
@@ -161,8 +171,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if manifest_res is not None and not manifest_res.passed:
             failed_gates.append("mcp_manifest")
         bundle_passed = not failed_gates
+        bundle_sha256 = compute_bundle_sha256(
+            diff_text,
+            red_text,
+            green_text,
+            manifest_hashes=manifest_res.hashes if manifest_res is not None else None,
+        )
         payload = {
             "passed": bundle_passed,
+            "bundle_sha256": bundle_sha256,
             "failed_gates": failed_gates,
             "diff": audit.to_dict(),
             "proof": proof_res.to_dict(),
