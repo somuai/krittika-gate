@@ -265,3 +265,116 @@ def test_cli_offline_check_repo_proof_and_manifest(tmp_path: Path, capsys) -> No
     capsys.readouterr()
     assert lock.is_file()
     assert cli_main(["check-mcp-manifest", "--manifest-file", str(manifest), "--lockfile", str(lock)]) == 0
+
+
+def test_ast_gate_diff_normalizes_indented_fragments_and_catches_real_errors() -> None:
+    fragment_diff = (
+        "--- a/pkg/mod.py\n"
+        "+++ b/pkg/mod.py\n"
+        "@@ -10,6 +10,12 @@\n"
+        " def handle(x, y):\n"
+        "+    supports_schema = (\n"
+        "+        False\n"
+        "+        if x is None\n"
+        "+        else True\n"
+        "+    )\n"
+        "     call_fn(\n"
+        "+        supports_schema,\n"
+        "     )\n"
+        "@@ -30,4 +36,8 @@\n"
+        "+    elif y > 0:\n"
+        "+        return await fetch(y)\n"
+        "@@ -40,4 +46,4 @@\n"
+        "+    except ValueError:\n"
+        "+        return None\n"
+        "@@ -50,2 +60,5 @@\n"
+        "+        \"token_usage\": {\n"
+        "+            \"prompt_tokens\": 11,\n"
+        "+        },\n"
+        "     assert True\n"
+        "+    *, provider: str | None = None,\n"
+    )
+    res_ok = audit_unified_diff(fragment_diff)
+    assert res_ok.passed, res_ok.findings
+
+    bad_syntax_diff = (
+        "--- a/pkg/mod.py\n"
+        "+++ b/pkg/mod.py\n"
+        "@@ -10,2 +10,3 @@\n"
+        "+    def broken(:\n"
+        "+        pass\n"
+    )
+    res_syntax = audit_unified_diff(bad_syntax_diff)
+    assert not res_syntax.passed
+    assert any(f.rule == "syntax_error" for f in res_syntax.findings)
+
+    bad_sink_diff = (
+        "--- a/pkg/mod.py\n"
+        "+++ b/pkg/mod.py\n"
+        "@@ -20,2 +20,4 @@\n"
+        "+    elif flag:\n"
+        "+        eval(user_input)\n"
+        "+        subprocess.run(cmd, shell=True)\n"
+        "@@ -30,2 +32,3 @@\n"
+        "+    except:\n"
+        "+        pass\n"
+        "@@ -40,2 +42,3 @@\n"
+        "+    except ValueError:\n"
+        "+        pass\n"
+    )
+    res_sink = audit_unified_diff(bad_sink_diff)
+    assert not res_sink.passed
+    rules = {f.rule for f in res_sink.findings}
+    assert {"unsafe_dynamic_exec", "unsafe_shell_true", "bare_except", "empty_except_pass"} <= rules
+
+
+def test_cli_check_diff_with_repo_dir_parses_full_post_patch_file(tmp_path: Path, capsys) -> None:
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    target = repo / "pkg" / "service.py"
+    target.write_text(
+        "import time\n"
+        "\n"
+        "def existing_legacy():\n"
+        "    time.sleep(0.1)\n"
+        "\n"
+        "def process(\n"
+        "    value: int,\n"
+        "    *,\n"
+        "    strict: bool = False,\n"
+        ") -> int:\n"
+        "    if strict and value < 0:\n"
+        "        return 0\n"
+        "    return value\n",
+        encoding="utf-8",
+    )
+    diff_file = tmp_path / "patch.diff"
+    diff_file.write_text(
+        "--- a/pkg/service.py\n"
+        "+++ b/pkg/service.py\n"
+        "@@ -6,4 +6,7 @@\n"
+        " def process(\n"
+        "     value: int,\n"
+        "+    *,\n"
+        "+    strict: bool = False,\n"
+        " ) -> int:\n"
+        "+    if strict and value < 0:\n"
+        "+        return 0\n"
+        "     return value\n",
+        encoding="utf-8",
+    )
+    rc = cli_main(["check-diff", "--diff-file", str(diff_file), "--repo-dir", str(repo)])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["passed"] is True
+
+    # Now introduce a security sink on an added line and confirm disk-mode catches it
+    target.write_text(
+        target.read_text(encoding="utf-8").replace("return 0", "return eval('0')"),
+        encoding="utf-8",
+    )
+    rc_bad = cli_main(["check-diff", "--diff-file", str(diff_file), "--repo-dir", str(repo)])
+    assert rc_bad == 2
+    out_bad = json.loads(capsys.readouterr().out)
+    assert any(f["rule"] == "unsafe_dynamic_exec" for f in out_bad["findings"])
+

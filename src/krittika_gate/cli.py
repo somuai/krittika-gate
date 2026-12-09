@@ -38,6 +38,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     diff_cmd.add_argument("--max-added-lines", type=int, default=None, help="Blast-radius added line cap.")
     diff_cmd.add_argument("--protect-workflows", action="store_true", help="Block .github/workflows edits.")
     diff_cmd.add_argument("--protect-lockfiles", action="store_true", help="Block lockfile modifications.")
+    diff_cmd.add_argument(
+        "--repo-dir",
+        type=Path,
+        default=None,
+        help="Optional repo root directory to parse full post-patch files on disk.",
+    )
 
     proof_cmd = sub.add_parser("check-proof", help="Verify Red-on-Base -> Green-on-Patch transcripts.")
     proof_cmd.add_argument("--red-log", type=Path, required=True, help="Pre-patch failing log file.")
@@ -78,6 +84,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_added_lines=args.max_added_lines,
             protect_workflows=args.protect_workflows,
             protect_lockfiles=args.protect_lockfiles,
+            repo_dir=args.repo_dir,
         )
         print(json.dumps(audit.to_dict(), indent=2))
         return 0 if audit.passed else 2

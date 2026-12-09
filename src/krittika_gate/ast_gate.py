@@ -6,7 +6,8 @@ import ast
 import re
 import textwrap
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 _EMOJI_RE = re.compile(
     "[\U0001f300-\U0001faff\u2600-\u27bf\U0001f1e0-\U0001f1ff]",
@@ -71,30 +72,103 @@ def audit_python_source(source: str, file_path: str = "<memory>") -> List[AstFin
         findings.append(AstFinding("syntax_error", file_path, exc.lineno or 1, str(exc)))
         return findings
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            _check_call_node(node, file_path, findings)
-        elif isinstance(node, ast.ExceptHandler):
-            if node.type is None:
-                findings.append(
-                    AstFinding("bare_except", file_path, node.lineno, "bare except clause disallowed")
-                )
-            elif len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
-                findings.append(
-                    AstFinding(
-                        "empty_except_pass", file_path, node.lineno, "except block swallows error with pass"
-                    )
-                )
-        elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
-            if _callee_name(node.exc.func) == "NotImplementedError":
-                findings.append(
-                    AstFinding("not_implemented_stub", file_path, node.lineno, "NotImplementedError stub")
-                )
+    _walk_ast_findings(tree, file_path, findings)
 
     for lineno, line in enumerate(source.splitlines(), start=1):
         _scan_line_hygiene(line, file_path, lineno, findings)
 
     return findings
+
+
+def _walk_ast_findings(
+    tree: ast.AST,
+    file_path: str,
+    findings: List[AstFinding],
+    *,
+    allowed_lines: Optional[Set[int]] = None,
+    line_offset: int = 0,
+    min_raw_line: int = 1,
+) -> None:
+    """Walk an AST and append rule violations, optionally filtered/mapped by line numbers."""
+    for node in ast.walk(tree):
+        raw_lineno = getattr(node, "lineno", None)
+        if raw_lineno is None or raw_lineno < min_raw_line:
+            continue
+        mapped_lineno = raw_lineno + line_offset
+        if allowed_lines is not None and mapped_lineno not in allowed_lines:
+            continue
+
+        if isinstance(node, ast.Call):
+            before = len(findings)
+            _check_call_node(node, file_path, findings)
+            if line_offset:
+                for idx in range(before, len(findings)):
+                    f = findings[idx]
+                    findings[idx] = AstFinding(f.rule, f.file_path, f.line + line_offset, f.detail)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                findings.append(
+                    AstFinding("bare_except", file_path, mapped_lineno, "bare except clause disallowed")
+                )
+            elif len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                findings.append(
+                    AstFinding(
+                        "empty_except_pass",
+                        file_path,
+                        mapped_lineno,
+                        "except block swallows error with pass",
+                    )
+                )
+        elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+            if _callee_name(node.exc.func) == "NotImplementedError":
+                findings.append(
+                    AstFinding("not_implemented_stub", file_path, mapped_lineno, "NotImplementedError stub")
+                )
+
+
+def _parse_diff_hunk(
+    hunk_lines: Sequence[str], file_path: str
+) -> Tuple[Optional[ast.AST], int, Optional[SyntaxError]]:
+    """Parse a Python diff hunk, normalizing indentation and valid partial-block fragments."""
+    src = textwrap.dedent("\n".join(hunk_lines))
+    if not src.strip():
+        return ast.parse(""), 0, None
+
+    first_err: Optional[SyntaxError] = None
+    try:
+        return ast.parse(src, filename=file_path), 0, None
+    except SyntaxError as exc:
+        first_err = exc
+
+    indented = textwrap.indent(src, "    ")
+    candidates: List[Tuple[str, int]] = [
+        (f"async def _hunk():\n{indented}\n", 1),
+        (f"async def _hunk():\n    while True:\n{textwrap.indent(src, '        ')}\n", 2),
+    ]
+
+    stripped = src.lstrip()
+    if stripped.startswith(("elif ", "elif(", "else:")):
+        candidates.append((f"async def _hunk():\n    if True:\n        pass\n{indented}\n", 3))
+    if stripped.startswith(("except ", "except:", "finally:")):
+        candidates.append((f"async def _hunk():\n    try:\n        pass\n{indented}\n", 3))
+    if src.rstrip().endswith(":"):
+        candidates.append((f"async def _hunk():\n{indented}\n        pass\n", 1))
+
+    candidates.extend(
+        [
+            (f"async def _hunk():\n    _hunk(\n{indented}\n    )\n", 2),
+            (f"async def _hunk():\n    _d = {{\n{indented}\n    }}\n", 2),
+            (f"def _hunk(\n{indented}\n):\n    pass\n", 1),
+        ]
+    )
+
+    for candidate_src, header_lines in candidates:
+        try:
+            return ast.parse(candidate_src, filename=file_path), header_lines, None
+        except SyntaxError:
+            continue
+
+    return None, 0, first_err
 
 
 def _check_call_node(node: ast.Call, file_path: str, findings: List[AstFinding]) -> None:
@@ -170,6 +244,9 @@ def _scan_line_hygiene(line: str, file_path: str, lineno: int, findings: List[As
             )
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
 def audit_unified_diff(
     diff_text: str,
     pr_body: str = "",
@@ -178,45 +255,95 @@ def audit_unified_diff(
     max_added_lines: Optional[int] = None,
     protect_workflows: bool = False,
     protect_lockfiles: bool = False,
+    repo_dir: Optional[Path] = None,
 ) -> DiffAuditResult:
     """Audit added diff hunks for AST anti-slop, security sinks, blast radius, and PR template."""
     findings: List[AstFinding] = []
     current_file = "<unknown>"
-    py_hunks: Dict[str, List[List[str]]] = {}
+    py_hunks: Dict[str, List[Tuple[int, List[str]]]] = {}
+    added_linenos: Dict[str, Set[int]] = {}
     current_hunk: List[str] = []
+    current_hunk_start = 1
+    new_lineno = 1
     touched_files: List[str] = []
     total_added = 0
 
     def _flush_hunk(fpath: str) -> None:
         if fpath.endswith(".py") and current_hunk:
-            py_hunks.setdefault(fpath, []).append(list(current_hunk))
+            py_hunks.setdefault(fpath, []).append((current_hunk_start, list(current_hunk)))
         current_hunk.clear()
 
     for raw_line in diff_text.splitlines():
         if raw_line.startswith("+++ b/"):
             _flush_hunk(current_file)
             current_file = raw_line[6:].strip()
+            new_lineno = 1
             if current_file not in touched_files:
                 touched_files.append(current_file)
             continue
+        if raw_line.startswith("--- "):
+            _flush_hunk(current_file)
+            continue
         if raw_line.startswith("@@ "):
             _flush_hunk(current_file)
+            match = _HUNK_HEADER_RE.match(raw_line)
+            new_lineno = int(match.group(1)) if match else 1
             continue
         if raw_line.startswith("+") and not raw_line.startswith("+++"):
             content = raw_line[1:]
             total_added += 1
-            _scan_line_hygiene(content, current_file, 0, findings)
             if current_file.endswith(".py"):
+                if not current_hunk:
+                    current_hunk_start = new_lineno
                 current_hunk.append(content)
+                added_linenos.setdefault(current_file, set()).add(new_lineno)
             elif "time.sleep(" in content:
-                findings.append(AstFinding("sleep_race_masking", current_file, 0, "time.sleep() in diff"))
+                findings.append(
+                    AstFinding("sleep_race_masking", current_file, new_lineno, "time.sleep() in diff")
+                )
+            _scan_line_hygiene(content, current_file, new_lineno, findings)
+            new_lineno += 1
+            continue
+        _flush_hunk(current_file)
+        if raw_line.startswith(" "):
+            new_lineno += 1
 
     _flush_hunk(current_file)
 
-    for fpath, hunks in py_hunks.items():
-        for hunk_lines in hunks:
-            snippet = textwrap.dedent("\n".join(hunk_lines))
-            findings.extend(audit_python_source(snippet, fpath))
+    base_dir = repo_dir if repo_dir is not None else Path.cwd()
+    for fpath in touched_files:
+        if not fpath.endswith(".py") or fpath == "<unknown>":
+            continue
+        disk_path = base_dir / fpath
+        if disk_path.is_file():
+            disk_source = disk_path.read_text(encoding="utf-8", errors="replace")
+            try:
+                tree = ast.parse(disk_source, filename=fpath)
+            except SyntaxError as exc:
+                findings.append(AstFinding("syntax_error", fpath, exc.lineno or 1, str(exc)))
+            else:
+                _walk_ast_findings(
+                    tree,
+                    fpath,
+                    findings,
+                    allowed_lines=added_linenos.get(fpath, set()),
+                )
+            continue
+
+        for hunk_start, hunk_lines in py_hunks.get(fpath, ()):
+            tree, header_lines, err = _parse_diff_hunk(hunk_lines, fpath)
+            if tree is None:
+                err_line = hunk_start + ((err.lineno or 1) - 1) if err is not None else hunk_start
+                err_msg = str(err) if err is not None else "invalid Python syntax"
+                findings.append(AstFinding("syntax_error", fpath, err_line, err_msg))
+                continue
+            _walk_ast_findings(
+                tree,
+                fpath,
+                findings,
+                line_offset=hunk_start - 1 - header_lines,
+                min_raw_line=header_lines + 1,
+            )
 
     if max_files is not None and len(touched_files) > max_files:
         findings.append(
