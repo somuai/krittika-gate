@@ -26,9 +26,7 @@ _TS_ANY_ESCAPE_RE = re.compile(r"(?::\s*any\b|\bas\s+any\b)")
 _JS_CATCH_EMPTY_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
 _WORKFLOW_RUN_INLINE_RE = re.compile(r"^(\s*)(?:-\s*)?run\s*:\s*(.*)$")
 _WORKFLOW_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\s*(?:#.*)?$")
-_WORKFLOW_UNTRUSTED_EXPR_RE = re.compile(
-    r"\$\{\{[^}]*\bgithub\.event\.(?!action\b|workflow\b)[^}]*\}\}"
-)
+_WORKFLOW_UNTRUSTED_EXPR_RE = re.compile(r"\$\{\{[^}]*\bgithub\.event\.(?!action\b|workflow\b)[^}]*\}\}")
 _LOCKFILE_SUFFIXES = (
     "package-lock.json",
     "yarn.lock",
@@ -325,9 +323,7 @@ def _scan_js_ts_block(
         lineno = stripped.count("\n", 0, match.start()) + 1 + line_offset
         if allowed_lines is not None and lineno not in allowed_lines:
             continue
-        findings.append(
-            AstFinding("js_empty_catch", file_path, lineno, "empty catch block swallows error")
-        )
+        findings.append(AstFinding("js_empty_catch", file_path, lineno, "empty catch block swallows error"))
 
 
 def audit_js_ts_source(source: str, file_path: str = "<memory>") -> List[AstFinding]:
@@ -390,9 +386,8 @@ def audit_workflow_yaml(
             if _WORKFLOW_BLOCK_SCALAR_RE.match(rhs):
                 in_run_block = True
                 run_parent_indent = key_indent
-            elif (
-                (allowed_lines is None or lineno in allowed_lines)
-                and _WORKFLOW_UNTRUSTED_EXPR_RE.search(rhs)
+            elif (allowed_lines is None or lineno in allowed_lines) and _WORKFLOW_UNTRUSTED_EXPR_RE.search(
+                rhs
             ):
                 findings.append(
                     AstFinding(

@@ -293,8 +293,8 @@ def test_ast_gate_diff_normalizes_indented_fragments_and_catches_real_errors() -
         "+    except ValueError:\n"
         "+        return None\n"
         "@@ -50,2 +60,5 @@\n"
-        "+        \"token_usage\": {\n"
-        "+            \"prompt_tokens\": 11,\n"
+        '+        "token_usage": {\n'
+        '+            "prompt_tokens": 11,\n'
         "+        },\n"
         "     assert True\n"
         "+    *, provider: str | None = None,\n"
@@ -303,11 +303,7 @@ def test_ast_gate_diff_normalizes_indented_fragments_and_catches_real_errors() -
     assert res_ok.passed, res_ok.findings
 
     bad_syntax_diff = (
-        "--- a/pkg/mod.py\n"
-        "+++ b/pkg/mod.py\n"
-        "@@ -10,2 +10,3 @@\n"
-        "+    def broken(:\n"
-        "+        pass\n"
+        "--- a/pkg/mod.py\n+++ b/pkg/mod.py\n@@ -10,2 +10,3 @@\n+    def broken(:\n+        pass\n"
     )
     res_syntax = audit_unified_diff(bad_syntax_diff)
     assert not res_syntax.passed
@@ -439,10 +435,10 @@ def test_ast_gate_workflow_yaml_injection() -> None:
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - name: Unsafe inline\n"
-        "        run: echo \"${{ github.event.issue.title }}\"\n"
+        '        run: echo "${{ github.event.issue.title }}"\n'
         "      - name: Unsafe multiline\n"
         "        run: |\n"
-        "          python script.py \"${{ github.event.comment.body }}\"\n"
+        '          python script.py "${{ github.event.comment.body }}"\n'
     )
     findings = audit_workflow_yaml(bad_wf, ".github/workflows/triage.yml")
     assert len(findings) == 2
@@ -456,7 +452,7 @@ def test_ast_gate_workflow_yaml_injection() -> None:
         "+      - if: ${{ github.event.action == 'opened' }}\n"
         "+        env:\n"
         "+          TITLE: ${{ github.event.issue.title }}\n"
-        "+        run: echo \"$TITLE\"\n"
+        '+        run: echo "$TITLE"\n'
     )
     assert audit_unified_diff(safe_wf_diff).passed
 
@@ -467,7 +463,7 @@ def test_ast_gate_workflow_yaml_injection() -> None:
         "     steps:\n"
         "       - run: |\n"
         "           echo starting\n"
-        "+          echo \"${{ github.event.pull_request.body }}\"\n"
+        '+          echo "${{ github.event.pull_request.body }}"\n'
     )
     res_wf = audit_unified_diff(unsafe_wf_diff)
     assert not res_wf.passed
@@ -536,5 +532,3 @@ def test_cli_audit_bundle_pass_and_fail(tmp_path: Path, capsys) -> None:
     assert out_fail["passed"] is False
     assert out_fail["failed_gates"] == ["proof"]
     assert out_fail["mcp_manifest"] is None
-
-

@@ -171,7 +171,8 @@ def _build_core_corpus() -> List[BenchCase]:
             "+++ b/src/adapter.py\n"
             "@@ -1,2 +1,4 @@\n"
             " def connect():\n"
-            "+    # TO" "DO: wire real client\n"
+            "+    # TO"
+            "DO: wire real client\n"
             "+    raise NotImplementedError('stub')\n",
         ),
         # --- JS/TS: Clean (6) ---
