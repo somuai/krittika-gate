@@ -8,7 +8,7 @@
 
 `krittika-gate` is the **production runtime enforcement package** designed to sit inside autonomous PR and MCP agent loops with zero third-party runtime dependencies. Every check compiles engineering playbooks into deterministic gates returning exit code `0` (`ALLOW` / passed) or `2` (`BLOCK` / `ESCALATE_MANUAL_REVIEW`).
 
-![krittika-gate v2 Architecture](docs/assets/krittika-gate-architecture.png)
+![krittika-gate L5 Architecture](docs/assets/krittika-gate-architecture.png)
 
 ---
 

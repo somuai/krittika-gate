@@ -18,8 +18,17 @@ _AI_COMMENT_RE = re.compile(
     r"(#|//)\s*(this\s+function\s+|helper\s+function\s+to\s+|initialize\s+variables|step\s+\d+:)",
     re.IGNORECASE,
 )
+_JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+_TS_EXTS = (".ts", ".tsx", ".mts", ".cts")
 _JS_SLEEP_RE = re.compile(r"\b(setTimeout|setInterval)\s*\(")
-_JS_DANGEROUS_RE = re.compile(r"\b(eval\s*\(|child_process\.(?:exec|execSync)\s*\()")
+_JS_DANGEROUS_RE = re.compile(r"\b(?:eval\s*\(|child_process\.(?:exec|execSync)\s*\(|new\s+Function\s*\()")
+_TS_ANY_ESCAPE_RE = re.compile(r"(?::\s*any\b|\bas\s+any\b)")
+_JS_CATCH_EMPTY_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
+_WORKFLOW_RUN_INLINE_RE = re.compile(r"^(\s*)(?:-\s*)?run\s*:\s*(.*)$")
+_WORKFLOW_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\s*(?:#.*)?$")
+_WORKFLOW_UNTRUSTED_EXPR_RE = re.compile(
+    r"\$\{\{[^}]*\bgithub\.event\.(?!action\b|workflow\b)[^}]*\}\}"
+)
 _LOCKFILE_SUFFIXES = (
     "package-lock.json",
     "yarn.lock",
@@ -224,6 +233,179 @@ def _callee_name(node: ast.AST) -> str:
     return ""
 
 
+def _is_js_ts_file(file_path: str) -> bool:
+    return file_path.endswith(_JS_EXTS)
+
+
+def _is_ts_file(file_path: str) -> bool:
+    return file_path.endswith(_TS_EXTS)
+
+
+def _is_workflow_yaml(file_path: str) -> bool:
+    normalized = file_path.replace("\\", "/")
+    return ".github/workflows/" in normalized and normalized.endswith((".yml", ".yaml"))
+
+
+def _strip_js_comments_preserve_lines(source: str) -> str:
+    """Replace // and /* */ comments with spaces while preserving line breaks."""
+    out: List[str] = []
+    i = 0
+    n = len(source)
+    in_single = False
+    in_double = False
+    in_template = False
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_single:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+        elif in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+        elif in_template:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "`":
+                in_template = False
+            i += 1
+        elif ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n and not (source[i] == "*" and i + 1 < n and source[i + 1] == "/"):
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            if i + 1 < n:
+                out.append("  ")
+                i += 2
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "`":
+                in_template = True
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _scan_js_ts_block(
+    source: str,
+    file_path: str,
+    findings: List[AstFinding],
+    *,
+    allowed_lines: Optional[Set[int]] = None,
+    line_offset: int = 0,
+) -> None:
+    """Detect multi-line and single-line empty catch blocks in JS/TS source."""
+    stripped = _strip_js_comments_preserve_lines(source)
+    for match in _JS_CATCH_EMPTY_RE.finditer(stripped):
+        lineno = stripped.count("\n", 0, match.start()) + 1 + line_offset
+        if allowed_lines is not None and lineno not in allowed_lines:
+            continue
+        findings.append(
+            AstFinding("js_empty_catch", file_path, lineno, "empty catch block swallows error")
+        )
+
+
+def audit_js_ts_source(source: str, file_path: str = "<memory>") -> List[AstFinding]:
+    """Inspect JS/TS source for timer race masks, unsafe sinks, `any` escapes, and empty catch."""
+    findings: List[AstFinding] = []
+    _scan_js_ts_block(source, file_path, findings)
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        _scan_line_hygiene(line, file_path, lineno, findings)
+    return list(dict.fromkeys(findings))
+
+
+def audit_workflow_yaml(
+    source: str,
+    file_path: str = "<memory>",
+    *,
+    allowed_lines: Optional[Set[int]] = None,
+    line_offset: int = 0,
+) -> List[AstFinding]:
+    """Detect untrusted `${{ github.event.* }}` interpolation inside GitHub Actions `run:` steps."""
+    findings: List[AstFinding] = []
+    in_run_block = False
+    run_parent_indent = -1
+
+    for idx, line in enumerate(source.splitlines(), start=1):
+        lineno = idx + line_offset
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+
+        if in_run_block:
+            if not stripped:
+                continue
+            if indent <= run_parent_indent:
+                in_run_block = False
+                run_parent_indent = -1
+            else:
+                if (
+                    not stripped.startswith("#")
+                    and (allowed_lines is None or lineno in allowed_lines)
+                    and _WORKFLOW_UNTRUSTED_EXPR_RE.search(line)
+                ):
+                    findings.append(
+                        AstFinding(
+                            "workflow_script_injection",
+                            file_path,
+                            lineno,
+                            "untrusted github.event.* interpolation in run: step",
+                        )
+                    )
+                continue
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        run_match = _WORKFLOW_RUN_INLINE_RE.match(line)
+        if run_match:
+            lead = run_match.group(1)
+            rhs = run_match.group(2).strip()
+            has_dash = line.lstrip(" ").startswith("- ")
+            key_indent = len(lead) + (2 if has_dash else 0)
+            if _WORKFLOW_BLOCK_SCALAR_RE.match(rhs):
+                in_run_block = True
+                run_parent_indent = key_indent
+            elif (
+                (allowed_lines is None or lineno in allowed_lines)
+                and _WORKFLOW_UNTRUSTED_EXPR_RE.search(rhs)
+            ):
+                findings.append(
+                    AstFinding(
+                        "workflow_script_injection",
+                        file_path,
+                        lineno,
+                        "untrusted github.event.* interpolation in run: step",
+                    )
+                )
+
+    return findings
+
+
 def _scan_line_hygiene(line: str, file_path: str, lineno: int, findings: List[AstFinding]) -> None:
     if _EMOJI_RE.search(line):
         findings.append(AstFinding("emoji_forbidden", file_path, lineno, "emoji character in diff or text"))
@@ -233,7 +415,10 @@ def _scan_line_hygiene(line: str, file_path: str, lineno: int, findings: List[As
         findings.append(
             AstFinding("conversational_ai_comment", file_path, lineno, "conversational narration comment")
         )
-    if file_path.endswith((".js", ".jsx", ".ts", ".tsx")):
+    if _is_js_ts_file(file_path):
+        code_part = line.lstrip()
+        if code_part.startswith("//") or code_part.startswith("*"):
+            return
         if _JS_SLEEP_RE.search(line):
             findings.append(
                 AstFinding("js_timer_masking", file_path, lineno, "setTimeout/setInterval disallowed")
@@ -241,6 +426,10 @@ def _scan_line_hygiene(line: str, file_path: str, lineno: int, findings: List[As
         if _JS_DANGEROUS_RE.search(line):
             findings.append(
                 AstFinding("unsafe_js_sink", file_path, lineno, "eval()/child_process.exec() disallowed")
+            )
+        if _is_ts_file(file_path) and _TS_ANY_ESCAPE_RE.search(line):
+            findings.append(
+                AstFinding("ts_any_escape", file_path, lineno, "TypeScript 'any' type escape disallowed")
             )
 
 
@@ -261,9 +450,12 @@ def audit_unified_diff(
     findings: List[AstFinding] = []
     current_file = "<unknown>"
     py_hunks: Dict[str, List[Tuple[int, List[str]]]] = {}
+    context_hunks: Dict[str, List[Tuple[int, List[str]]]] = {}
     added_linenos: Dict[str, Set[int]] = {}
     current_hunk: List[str] = []
     current_hunk_start = 1
+    current_ctx_hunk: List[str] = []
+    current_ctx_start = 1
     new_lineno = 1
     touched_files: List[str] = []
     total_added = 0
@@ -273,9 +465,15 @@ def audit_unified_diff(
             py_hunks.setdefault(fpath, []).append((current_hunk_start, list(current_hunk)))
         current_hunk.clear()
 
+    def _flush_ctx_hunk(fpath: str) -> None:
+        if (_is_js_ts_file(fpath) or _is_workflow_yaml(fpath)) and current_ctx_hunk:
+            context_hunks.setdefault(fpath, []).append((current_ctx_start, list(current_ctx_hunk)))
+        current_ctx_hunk.clear()
+
     for raw_line in diff_text.splitlines():
         if raw_line.startswith("+++ b/"):
             _flush_hunk(current_file)
+            _flush_ctx_hunk(current_file)
             current_file = raw_line[6:].strip()
             new_lineno = 1
             if current_file not in touched_files:
@@ -283,67 +481,103 @@ def audit_unified_diff(
             continue
         if raw_line.startswith("--- "):
             _flush_hunk(current_file)
+            _flush_ctx_hunk(current_file)
             continue
         if raw_line.startswith("@@ "):
             _flush_hunk(current_file)
+            _flush_ctx_hunk(current_file)
             match = _HUNK_HEADER_RE.match(raw_line)
             new_lineno = int(match.group(1)) if match else 1
             continue
         if raw_line.startswith("+") and not raw_line.startswith("+++"):
             content = raw_line[1:]
             total_added += 1
+            added_linenos.setdefault(current_file, set()).add(new_lineno)
             if current_file.endswith(".py"):
                 if not current_hunk:
                     current_hunk_start = new_lineno
                 current_hunk.append(content)
-                added_linenos.setdefault(current_file, set()).add(new_lineno)
             elif "time.sleep(" in content:
                 findings.append(
                     AstFinding("sleep_race_masking", current_file, new_lineno, "time.sleep() in diff")
                 )
+            if _is_js_ts_file(current_file) or _is_workflow_yaml(current_file):
+                if not current_ctx_hunk:
+                    current_ctx_start = new_lineno
+                current_ctx_hunk.append(content)
             _scan_line_hygiene(content, current_file, new_lineno, findings)
             new_lineno += 1
             continue
         _flush_hunk(current_file)
         if raw_line.startswith(" "):
+            if _is_js_ts_file(current_file) or _is_workflow_yaml(current_file):
+                if not current_ctx_hunk:
+                    current_ctx_start = new_lineno
+                current_ctx_hunk.append(raw_line[1:])
             new_lineno += 1
 
     _flush_hunk(current_file)
+    _flush_ctx_hunk(current_file)
 
     base_dir = repo_dir if repo_dir is not None else Path.cwd()
     for fpath in touched_files:
-        if not fpath.endswith(".py") or fpath == "<unknown>":
+        if fpath == "<unknown>":
             continue
         disk_path = base_dir / fpath
-        if disk_path.is_file():
-            disk_source = disk_path.read_text(encoding="utf-8", errors="replace")
-            try:
-                tree = ast.parse(disk_source, filename=fpath)
-            except SyntaxError as exc:
-                findings.append(AstFinding("syntax_error", fpath, exc.lineno or 1, str(exc)))
-            else:
+        file_added = added_linenos.get(fpath, set())
+
+        if fpath.endswith(".py"):
+            if disk_path.is_file():
+                disk_source = disk_path.read_text(encoding="utf-8", errors="replace")
+                try:
+                    disk_tree = ast.parse(disk_source, filename=fpath)
+                except SyntaxError as exc:
+                    findings.append(AstFinding("syntax_error", fpath, exc.lineno or 1, str(exc)))
+                else:
+                    _walk_ast_findings(disk_tree, fpath, findings, allowed_lines=file_added)
+                continue
+
+            for hunk_start, hunk_lines in py_hunks.get(fpath, ()):
+                hunk_tree, header_lines, err = _parse_diff_hunk(hunk_lines, fpath)
+                if hunk_tree is None:
+                    err_line = hunk_start + ((err.lineno or 1) - 1) if err is not None else hunk_start
+                    err_msg = str(err) if err is not None else "invalid Python syntax"
+                    findings.append(AstFinding("syntax_error", fpath, err_line, err_msg))
+                    continue
                 _walk_ast_findings(
-                    tree,
+                    hunk_tree,
                     fpath,
                     findings,
-                    allowed_lines=added_linenos.get(fpath, set()),
+                    line_offset=hunk_start - 1 - header_lines,
+                    min_raw_line=header_lines + 1,
                 )
-            continue
-
-        for hunk_start, hunk_lines in py_hunks.get(fpath, ()):
-            tree, header_lines, err = _parse_diff_hunk(hunk_lines, fpath)
-            if tree is None:
-                err_line = hunk_start + ((err.lineno or 1) - 1) if err is not None else hunk_start
-                err_msg = str(err) if err is not None else "invalid Python syntax"
-                findings.append(AstFinding("syntax_error", fpath, err_line, err_msg))
-                continue
-            _walk_ast_findings(
-                tree,
-                fpath,
-                findings,
-                line_offset=hunk_start - 1 - header_lines,
-                min_raw_line=header_lines + 1,
-            )
+        elif _is_js_ts_file(fpath):
+            if disk_path.is_file():
+                disk_source = disk_path.read_text(encoding="utf-8", errors="replace")
+                _scan_js_ts_block(disk_source, fpath, findings, allowed_lines=file_added)
+            else:
+                for hunk_start, hunk_lines in context_hunks.get(fpath, ()):
+                    _scan_js_ts_block(
+                        "\n".join(hunk_lines),
+                        fpath,
+                        findings,
+                        allowed_lines=file_added,
+                        line_offset=hunk_start - 1,
+                    )
+        elif _is_workflow_yaml(fpath):
+            if disk_path.is_file():
+                disk_source = disk_path.read_text(encoding="utf-8", errors="replace")
+                findings.extend(audit_workflow_yaml(disk_source, fpath, allowed_lines=file_added))
+            else:
+                for hunk_start, hunk_lines in context_hunks.get(fpath, ()):
+                    findings.extend(
+                        audit_workflow_yaml(
+                            "\n".join(hunk_lines),
+                            fpath,
+                            allowed_lines=file_added,
+                            line_offset=hunk_start - 1,
+                        )
+                    )
 
     if max_files is not None and len(touched_files) > max_files:
         findings.append(

@@ -6,7 +6,12 @@ import base64
 import json
 from pathlib import Path
 
-from krittika_gate.ast_gate import audit_python_source, audit_unified_diff
+from krittika_gate.ast_gate import (
+    audit_js_ts_source,
+    audit_python_source,
+    audit_unified_diff,
+    audit_workflow_yaml,
+)
 from krittika_gate.cli import main as cli_main
 from krittika_gate.mcp_manifest import compute_manifest_hashes, verify_mcp_manifest
 from krittika_gate.proof_gate import audit_repro_proof
@@ -377,4 +382,159 @@ def test_cli_check_diff_with_repo_dir_parses_full_post_patch_file(tmp_path: Path
     assert rc_bad == 2
     out_bad = json.loads(capsys.readouterr().out)
     assert any(f["rule"] == "unsafe_dynamic_exec" for f in out_bad["findings"])
+
+
+def test_ast_gate_js_ts_checks() -> None:
+    bad_ts = (
+        "export function handler(payload: any): void {\n"
+        "  setTimeout(() => {}, 100);\n"
+        "  eval('1 + 1');\n"
+        "  try {\n"
+        "    JSON.parse(payload as any);\n"
+        "  } catch (err) {\n"
+        "  }\n"
+        "}\n"
+    )
+    findings = audit_js_ts_source(bad_ts, "src/handler.ts")
+    rules = {f.rule for f in findings}
+    assert {"ts_any_escape", "js_timer_masking", "unsafe_js_sink", "js_empty_catch"} <= rules
+
+    clean_ts_diff = (
+        "--- a/src/handler.ts\n"
+        "+++ b/src/handler.ts\n"
+        "@@ -1,2 +1,7 @@\n"
+        "+// Do not use : any or setTimeout() here\n"
+        "+export function parseNum(raw: string): number {\n"
+        "+  try {\n"
+        "+    return Number(raw);\n"
+        "+  } catch (err) {\n"
+        "+    throw new Error(String(err));\n"
+        "+  }\n"
+        "+}\n"
+    )
+    assert audit_unified_diff(clean_ts_diff).passed
+
+    bad_ts_diff = (
+        "--- a/src/handler.ts\n"
+        "+++ b/src/handler.ts\n"
+        "@@ -1,2 +1,6 @@\n"
+        "+export function bad(x: any): void {\n"
+        "+  setInterval(() => {}, 50);\n"
+        "+  try {\n"
+        "+    eval(x);\n"
+        "+  } catch (e) {}\n"
+        "+}\n"
+    )
+    res_bad = audit_unified_diff(bad_ts_diff)
+    assert not res_bad.passed
+    bad_rules = {f.rule for f in res_bad.findings}
+    assert {"ts_any_escape", "js_timer_masking", "unsafe_js_sink", "js_empty_catch"} <= bad_rules
+
+
+def test_ast_gate_workflow_yaml_injection() -> None:
+    bad_wf = (
+        "on: issues\n"
+        "jobs:\n"
+        "  triage:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - name: Unsafe inline\n"
+        "        run: echo \"${{ github.event.issue.title }}\"\n"
+        "      - name: Unsafe multiline\n"
+        "        run: |\n"
+        "          python script.py \"${{ github.event.comment.body }}\"\n"
+    )
+    findings = audit_workflow_yaml(bad_wf, ".github/workflows/triage.yml")
+    assert len(findings) == 2
+    assert all(f.rule == "workflow_script_injection" for f in findings)
+
+    safe_wf_diff = (
+        "--- a/.github/workflows/triage.yml\n"
+        "+++ b/.github/workflows/triage.yml\n"
+        "@@ -5,2 +5,6 @@\n"
+        "     steps:\n"
+        "+      - if: ${{ github.event.action == 'opened' }}\n"
+        "+        env:\n"
+        "+          TITLE: ${{ github.event.issue.title }}\n"
+        "+        run: echo \"$TITLE\"\n"
+    )
+    assert audit_unified_diff(safe_wf_diff).passed
+
+    unsafe_wf_diff = (
+        "--- a/.github/workflows/triage.yml\n"
+        "+++ b/.github/workflows/triage.yml\n"
+        "@@ -5,3 +5,4 @@\n"
+        "     steps:\n"
+        "       - run: |\n"
+        "           echo starting\n"
+        "+          echo \"${{ github.event.pull_request.body }}\"\n"
+    )
+    res_wf = audit_unified_diff(unsafe_wf_diff)
+    assert not res_wf.passed
+    assert any(f.rule == "workflow_script_injection" for f in res_wf.findings)
+
+
+def test_cli_audit_bundle_pass_and_fail(tmp_path: Path, capsys) -> None:
+    diff_file = tmp_path / "clean.diff"
+    diff_file.write_text(
+        "--- a/src/fix.py\n"
+        "+++ b/src/fix.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+def add(a: int, b: int) -> int:\n"
+        "+    return a + b\n",
+        encoding="utf-8",
+    )
+    red = tmp_path / "red.log"
+    green = tmp_path / "green.log"
+    red.write_text("FAILED test_add - AssertionError\n", encoding="utf-8")
+    green.write_text("1 passed in 0.02s\n", encoding="utf-8")
+
+    manifest = tmp_path / "tools.json"
+    lock = tmp_path / "tools.lock.json"
+    tools = [{"name": "ping", "description": "Health check", "inputSchema": {"type": "object"}}]
+    manifest.write_text(json.dumps({"tools": tools}), encoding="utf-8")
+    lock.write_text(json.dumps(compute_manifest_hashes(tools)), encoding="utf-8")
+
+    rc_ok = cli_main(
+        [
+            "audit-bundle",
+            "--diff-file",
+            str(diff_file),
+            "--red-log",
+            str(red),
+            "--green-log",
+            str(green),
+            "--manifest-file",
+            str(manifest),
+            "--lockfile",
+            str(lock),
+        ]
+    )
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["passed"] is True
+    assert out_ok["failed_gates"] == []
+    assert out_ok["diff"]["passed"] is True
+    assert out_ok["proof"]["passed"] is True
+    assert out_ok["mcp_manifest"]["passed"] is True
+
+    # Without manifest-file, mcp_manifest is null and failing proof fails bundle with exit 2
+    red.write_text("1 passed in 0.01s\n", encoding="utf-8")
+    rc_fail = cli_main(
+        [
+            "audit-bundle",
+            "--diff-file",
+            str(diff_file),
+            "--red-log",
+            str(red),
+            "--green-log",
+            str(green),
+        ]
+    )
+    assert rc_fail == 2
+    out_fail = json.loads(capsys.readouterr().out)
+    assert out_fail["passed"] is False
+    assert out_fail["failed_gates"] == ["proof"]
+    assert out_fail["mcp_manifest"] is None
+
 

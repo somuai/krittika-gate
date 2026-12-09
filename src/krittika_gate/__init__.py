@@ -1,6 +1,13 @@
 """Public API for krittika_gate."""
 
-from krittika_gate.ast_gate import AstFinding, DiffAuditResult, audit_python_source, audit_unified_diff
+from krittika_gate.ast_gate import (
+    AstFinding,
+    DiffAuditResult,
+    audit_js_ts_source,
+    audit_python_source,
+    audit_unified_diff,
+    audit_workflow_yaml,
+)
 from krittika_gate.mcp_manifest import (
     ManifestAuditResult,
     canonical_tool_hash,
@@ -27,9 +34,11 @@ __all__ = [
     "SystemOneAnswer",
     "SystemOneClient",
     "SystemOneResponse",
+    "audit_js_ts_source",
     "audit_python_source",
     "audit_repro_proof",
     "audit_unified_diff",
+    "audit_workflow_yaml",
     "canonical_tool_hash",
     "compute_manifest_hashes",
     "evaluate_repo_readiness",
